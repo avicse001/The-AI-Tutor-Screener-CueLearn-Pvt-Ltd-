@@ -1,0 +1,97 @@
+{
+  "theme": "Light",
+  "archetype": "Organic & Earthy",
+  "archetype_description": "Trust, Growth, Calm - perfect for an EdTech HR screening tool. Grounded, matte, physical, emphasizing warmth and patience.",
+  "colors": {
+    "background": "#F9F6F0",
+    "surface": "#FFFFFF",
+    "surface_secondary": "#E5E2DC",
+    "primary": "#1A3626",
+    "primary_hover": "#244934",
+    "accent_terracotta": "#C85A40",
+    "accent_ochre": "#DDA74F",
+    "text_main": "#1C1C1C",
+    "text_muted": "#5C5C5C",
+    "border": "#E5E2DC"
+  },
+  "typography": {
+    "headings": "Outfit",
+    "body": "Manrope",
+    "mono": "JetBrains Mono",
+    "scale": {
+      "h1": "text-4xl sm:text-5xl lg:text-6xl tracking-tight font-medium",
+      "h2": "text-2xl sm:text-3xl lg:text-4xl tracking-tight font-medium",
+      "h3": "text-xl sm:text-2xl font-medium",
+      "h4": "text-lg font-medium",
+      "body": "text-base leading-relaxed",
+      "small": "text-sm",
+      "overline": "text-xs uppercase tracking-[0.2em] font-semibold"
+    }
+  },
+  "layout": {
+    "spacing_scale": "Generous spacing. Use p-6, p-8, p-12 for containers.",
+    "border_radius": "Subtle roundness. rounded-2xl for main cards, rounded-xl for inner elements, rounded-full for buttons.",
+    "landing_page_grid": "Bento Tetris Grid Mode A - grid-cols-1 md:grid-cols-12 with gap-8.",
+    "dashboard_grid": "Control Room Grid Mode B - dense, grid-cols-1 lg:grid-cols-4 with gap-6. Use h-full for stretching."
+  },
+  "surface_styles": {
+    "header": "Crystal Glassmorphism: backdrop-blur-xl bg-[#F9F6F0]/70 border-b border-[#E5E2DC]/50",
+    "cards": "Tactile Neumorphism: bg-white shadow-sm border border-[#E5E2DC]/50",
+    "active_card": "Tracing Beam inspired: border-[#1A3626] shadow-md ring-1 ring-[#1A3626]/20"
+  },
+  "components": {
+    "buttons": "Primary: bg-[#1A3626] text-white rounded-full px-6 py-3 hover:bg-[#244934]. Secondary: bg-transparent border border-[#1A3626] text-[#1A3626] rounded-full.",
+    "badges": "Strong Yes: bg-green-100 text-green-800. Yes: bg-blue-100 text-blue-800. Borderline: bg-yellow-100 text-yellow-800. No: bg-red-100 text-red-800.",
+    "charts": "Use Recharts for the Radar Chart (Soft Skills) and Bar Charts (Scoring breakdown). Use primary colors for fills with 20% opacity.",
+    "voice_orb": "Framer Motion animated div. Idle: scale 1. Listening: pulse scale 1.05. Thinking: rotate gradient. Speaking: concentric expanding rings using map and motion.div."
+  },
+  "animations": {
+    "page_transitions": "Fade and slight upward translate (opacity: 0, y: 10 to opacity: 1, y: 0) using Framer Motion.",
+    "hover_states": "-translate-y-1, shadow-lg transition-all duration-300",
+    "voice_waves": "Use staggerChildren for mic visualizer bars scaling vertically on audio activity."
+  },
+  "media": {
+    "images": [
+      {
+        "category": "hero_abstract_background",
+        "url": "https://static.prod-images.emergentagent.com/jobs/fa11e7fa-7bdd-4208-941a-03b30505e197/images/592c7dbe358896f651bbc6b7f2f4621cb5c51f6e702e638beb7ee8c440d8b45f.png",
+        "description": "Abstract, warm, flowing sound wave in terracotta and sage green. Use as the hero section background graphic."
+      },
+      {
+        "category": "voice_pulse_orb",
+        "url": "https://static.prod-images.emergentagent.com/jobs/fa11e7fa-7bdd-4208-941a-03b30505e197/images/8485c29435732d90cdb64584ef7a60b65ea4cf8a4d952f8449b841bd859fe00b.png",
+        "description": "Abstract geometric soft spheres intersecting. Can be used inside the voice orb or as a fallback avatar."
+      },
+      {
+        "category": "candidate_avatar_1",
+        "url": "https://images.pexels.com/photos/5905753/pexels-photo-5905753.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Smiling female teacher in classroom. Use for candidate profiles in the admin dashboard and report page."
+      },
+      {
+        "category": "candidate_avatar_2",
+        "url": "https://images.pexels.com/photos/8423062/pexels-photo-8423062.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Friendly female teacher at whiteboard. Use for another candidate profile or testimonial."
+      },
+      {
+        "category": "company_logo_1",
+        "url": "https://images.unsplash.com/photo-1572533717789-543da73adb20?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1Nzd8MHwxfHNlYXJjaHw0fHxtb2Rlcm4lMjBjb21wYW55JTIwbG9nbyUyMG1pbmltYWx8ZW58MHx8fHwxNzc2Nzg3NDk0fDA&ixlib=rb-4.1.0&q=85",
+        "description": "Devparc logo. Use as a placeholder for EdTech partner/sponsor logos."
+      }
+    ],
+    "icons": "lucide-react"
+  },
+  "specific_flows": {
+    "landing_page": "Hero with hero_abstract_background, value prop focused on $1M SaaS feel for EdTech HR. Testimonials bento grid. Clear CTA 'Start Candidate Setup'.",
+    "interview_screen": "Minimalist. voice_pulse_orb centered. Framer motion rings mapping to Listening, Thinking, Speaking states. Streaming transcript below the orb.",
+    "report_dashboard": "Admin side. Top summary cards (Overall Score, Recommendation). Recharts Radar chart comparing candidate to baseline. Audio replay timeline."
+  },
+  "instructions_to_main_agent": [
+    "Install and use lucide-react for all icons.",
+    "Install framer-motion for the voice orb animations and page transitions.",
+    "Install recharts for the radar and bar charts on the report dashboard.",
+    "Ensure all interactive elements have data-testid attributes.",
+    "Avoid standard Shadcn cards on the landing page; use custom HTML/Tailwind for bento grids.",
+    "For the dashboard, use Shadcn but apply the specific border/shadow rules from surface_styles.",
+    "NEVER use placeholder text or dummy image URLs. Only use the provided media URLs."
+  ]
+}
