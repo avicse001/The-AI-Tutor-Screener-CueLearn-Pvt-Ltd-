@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import Header from "@/components/Header";
-import { getReport, getSession } from "@/lib/api";
+import { getReport, getSession, regenerateReport } from "@/lib/api";
+import { toast } from "sonner";
 import {
   Radar,
   RadarChart,
@@ -76,13 +77,32 @@ export default function Report() {
         <Header />
         <div className="max-w-3xl mx-auto px-6 py-20 text-center">
           <p className="text-[#5C5C5C]">{err}</p>
-          <Link
-            to="/admin"
-            className="mt-4 inline-block text-[#1A3626] underline"
-            data-testid="report-back-admin"
+          <button
+            data-testid="report-regenerate-btn"
+            onClick={async () => {
+              try {
+                toast.info("Regenerating report…");
+                await regenerateReport(sessionId);
+                const r = await getReport(sessionId);
+                setReport(r);
+                setErr(null);
+              } catch (e) {
+                toast.error("Still failing — please retry in a moment.");
+              }
+            }}
+            className="mt-4 inline-flex items-center gap-2 bg-[#1A3626] text-[#F9F6F0] rounded-full px-5 py-2.5"
           >
-            Back to admin
-          </Link>
+            Generate report
+          </button>
+          <div className="mt-4">
+            <Link
+              to="/admin"
+              className="inline-block text-[#1A3626] underline text-sm"
+              data-testid="report-back-admin"
+            >
+              Back to admin
+            </Link>
+          </div>
         </div>
       </div>
     );

@@ -80,8 +80,10 @@ export default function Interview() {
       setState("speaking");
       await playBase64Audio(data.audio_b64);
       setState("idle");
-      if (data.done) {
+      if (data.done && data.report_id) {
         setTimeout(() => navigate(`/report/${sessionId}`), 900);
+      } else if (data.report_error) {
+        toast.error("Report couldn't be generated — please try again.");
       }
     } catch (e) {
       toast.error("Network hiccup — retrying in a moment.");

@@ -138,20 +138,49 @@ No markdown. No prose outside JSON.
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
+def _sanitize_json_text(s: str) -> str:
+    """Escape raw control chars inside JSON string literals so json.loads succeeds."""
+    out = []
+    in_str = False
+    escape = False
+    for ch in s:
+        if escape:
+            out.append(ch)
+            escape = False
+            continue
+        if ch == "\\" and in_str:
+            out.append(ch)
+            escape = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            out.append(ch)
+            continue
+        if in_str and ch in ("\n", "\r", "\t"):
+            out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[ch])
+            continue
+        out.append(ch)
+    return "".join(out)
+
 def _extract_json(text: str) -> Dict[str, Any]:
-    """Best-effort JSON extractor (strips code fences, finds first {...} block)."""
+    """Best-effort JSON extractor (strips code fences, finds first {...} block, sanitizes control chars)."""
     if not text:
         raise ValueError("Empty LLM response")
     cleaned = text.strip()
     cleaned = re.sub(r"^```(?:json)?", "", cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r"```$", "", cleaned).strip()
-    try:
-        return json.loads(cleaned)
-    except Exception:
-        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
-        raise
+    candidates = [cleaned]
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if match:
+        candidates.append(match.group(0))
+    last_err = None
+    for cand in candidates:
+        for attempt in (cand, _sanitize_json_text(cand)):
+            try:
+                return json.loads(attempt)
+            except Exception as e:
+                last_err = e
+    raise last_err or ValueError("JSON parse failed")
 
 async def _llm_next_question(session: Dict[str, Any]) -> Dict[str, Any]:
     sys_prompt = INTERVIEWER_SYSTEM_PROMPT.format(
@@ -187,11 +216,6 @@ async def _llm_next_question(session: Dict[str, Any]) -> Dict[str, Any]:
 
 async def _llm_generate_report(session: Dict[str, Any]) -> Dict[str, Any]:
     sys_prompt = REPORT_SYSTEM_PROMPT.format(role=session["role"])
-    chat = LlmChat(
-        api_key=EMERGENT_LLM_KEY,
-        session_id=f"report-{session['session_id']}",
-        system_message=sys_prompt,
-    ).with_model("openai", "gpt-5.2")
 
     transcript_lines = []
     for t in session.get("turns", []):
@@ -199,10 +223,28 @@ async def _llm_generate_report(session: Dict[str, Any]) -> Dict[str, Any]:
         transcript_lines.append(f"{who}: {t['text']}")
     transcript = "\n".join(transcript_lines) or "(no transcript)"
 
-    user_text = f"Candidate: {session['candidate_name']}\nRole: {session['role']}\n\nTRANSCRIPT:\n{transcript}\n\nReturn ONLY the JSON evaluation."
-    resp = await chat.send_message(UserMessage(text=user_text))
-    data = _extract_json(resp)
-    return data
+    base_user = f"Candidate: {session['candidate_name']}\nRole: {session['role']}\n\nTRANSCRIPT:\n{transcript}\n\nReturn ONLY the JSON evaluation."
+
+    last_err = None
+    for attempt in range(3):
+        try:
+            chat = LlmChat(
+                api_key=EMERGENT_LLM_KEY,
+                session_id=f"report-{session['session_id']}-{attempt}",
+                system_message=sys_prompt,
+            ).with_model("openai", "gpt-5.2")
+            user_text = base_user if attempt == 0 else (
+                base_user
+                + "\n\nIMPORTANT: previous attempt returned invalid JSON. "
+                "Output ONLY a single valid JSON object. Escape all double quotes inside string values with \\\". "
+                "No markdown, no code fences, no text before or after."
+            )
+            resp = await chat.send_message(UserMessage(text=user_text))
+            return _extract_json(resp)
+        except Exception as e:
+            last_err = e
+            logging.warning(f"Report gen attempt {attempt+1} failed: {e}")
+    raise last_err or RuntimeError("Report generation failed")
 
 async def _tts_b64(text: str, voice: str = "coral") -> str:
     if not text:
@@ -277,16 +319,10 @@ async def respond_interview(body: RespondIn):
         "turns": session["turns"],
         "total_questions": session["total_questions"],
     }
-    if done:
-        session["status"] = "completed"
-        session["completed_at"] = now_iso()
-        update["status"] = "completed"
-        update["completed_at"] = session["completed_at"]
-
-    await db.sessions.update_one({"session_id": body.session_id}, {"$set": update})
 
     audio_b64 = await _tts_b64(question)
     report_id = None
+    report_error = None
     if done:
         try:
             rep = await _llm_generate_report(session)
@@ -310,14 +346,24 @@ async def respond_interview(body: RespondIn):
                 upsert=True,
             )
             report_id = body.session_id
+            session["status"] = "completed"
+            session["completed_at"] = now_iso()
+            update["status"] = "completed"
+            update["completed_at"] = session["completed_at"]
         except Exception as e:
             logging.exception(f"Report gen failed: {e}")
+            report_error = "report_generation_failed"
+            # Keep session in_progress so a retry endpoint can be called
+            done = False
+
+    await db.sessions.update_one({"session_id": body.session_id}, {"$set": update})
 
     return {
         "question": question,
         "audio_b64": audio_b64,
         "done": done,
         "report_id": report_id,
+        "report_error": report_error,
     }
 
 @api_router.get("/interview/{session_id}")
@@ -355,6 +401,37 @@ async def list_candidates():
             "recommendation": rep["recommendation"] if rep else None,
         })
     return out
+
+@api_router.post("/report/{session_id}/regenerate")
+async def regenerate_report(session_id: str):
+    session = await db.sessions.find_one({"session_id": session_id}, {"_id": 0})
+    if not session:
+        raise HTTPException(404, "Session not found")
+    try:
+        rep = await _llm_generate_report(session)
+    except Exception as e:
+        logging.exception(f"Regenerate report failed: {e}")
+        raise HTTPException(500, "Report generation failed")
+    report_doc = {
+        "session_id": session_id,
+        "candidate_name": session["candidate_name"],
+        "role": session["role"],
+        "scores": rep.get("scores", {}),
+        "explanations": rep.get("explanations", {}),
+        "quotes": rep.get("quotes", []),
+        "overall_score": float(rep.get("overall_score", 0.0)),
+        "recommendation": rep.get("recommendation", "Borderline"),
+        "summary": rep.get("summary", ""),
+        "strengths": rep.get("strengths", []),
+        "growth_areas": rep.get("growth_areas", []),
+        "created_at": now_iso(),
+    }
+    await db.reports.update_one({"session_id": session_id}, {"$set": report_doc}, upsert=True)
+    await db.sessions.update_one(
+        {"session_id": session_id},
+        {"$set": {"status": "completed", "completed_at": now_iso()}},
+    )
+    return {"report_id": session_id, "ok": True}
 
 @api_router.post("/tts")
 async def tts_endpoint(body: TTSIn):

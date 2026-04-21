@@ -20,6 +20,9 @@ export const getSession = (session_id) =>
 export const listCandidates = () =>
   api.get(`/candidates`).then((r) => r.data);
 
+export const regenerateReport = (session_id) =>
+  api.post(`/report/${session_id}/regenerate`).then((r) => r.data);
+
 export const playBase64Audio = (b64) =>
   new Promise((resolve) => {
     if (!b64) return resolve();
