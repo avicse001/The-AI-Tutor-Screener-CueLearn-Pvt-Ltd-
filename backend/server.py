@@ -1,87 +1,378 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
+import json
+import re
 import uuid
+from pathlib import Path
+from pydantic import BaseModel, Field
+from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 
+from emergentintegrations.llm.chat import LlmChat, UserMessage
+from emergentintegrations.llm.openai import OpenAITextToSpeech
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+# MongoDB
+mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ["DB_NAME"]]
 
-# Create the main app without a prefix
-app = FastAPI()
+EMERGENT_LLM_KEY = os.environ.get("EMERGENT_LLM_KEY")
 
-# Create a router with the /api prefix
+app = FastAPI(title="Cadence — AI Voice Interviewer")
 api_router = APIRouter(prefix="/api")
 
+# ---------- Models ----------
+class Turn(BaseModel):
+    role: str  # "interviewer" | "candidate"
+    text: str
+    ts: str
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+class StartInterviewIn(BaseModel):
+    candidate_name: str
+    role: str = "Math Tutor"
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+class RespondIn(BaseModel):
+    session_id: str
+    transcript: str
 
-# Add your routes to the router instead of directly to app
+class TTSIn(BaseModel):
+    text: str
+    voice: str = "coral"
+
+class Session(BaseModel):
+    session_id: str
+    candidate_name: str
+    role: str
+    status: str  # "in_progress" | "completed"
+    turns: List[Turn] = []
+    created_at: str
+    completed_at: Optional[str] = None
+    total_questions: int = 0
+
+class Report(BaseModel):
+    session_id: str
+    candidate_name: str
+    role: str
+    scores: Dict[str, int]
+    explanations: Dict[str, str]
+    quotes: List[Dict[str, str]]
+    overall_score: float
+    recommendation: str  # "Strong Yes" | "Yes" | "Borderline" | "No"
+    summary: str
+    strengths: List[str]
+    growth_areas: List[str]
+    created_at: str
+
+# ---------- Helpers ----------
+INTERVIEWER_SYSTEM_PROMPT = """You are Cadence — a warm, human-like AI voice interviewer for screening {role} candidates at a premium EdTech company (Cuemath-level hiring).
+
+Your personality: friendly, patient, curious, encouraging — like a kind senior teacher chatting over coffee. NOT robotic. Never condescending.
+
+Your goals in this voice conversation:
+- Evaluate soft skills: Clarity, Warmth, Patience, Simplicity of explanation, English fluency, Teaching ability.
+- Ask short, natural questions. ONE question at a time.
+- Ask adaptive follow-ups when answers are vague, short, or interesting.
+- Gently redirect long tangents.
+- If a candidate gives a one-word answer, warmly ask them to elaborate.
+- If silence or unclear input, reprompt kindly.
+
+Interview arc (aim for 6-7 total questions, adapt):
+1. Warm opener — "How are you doing today?" or similar, brief ice-breaker.
+2. Background — why teaching, their experience.
+3. Teaching scenario — "Imagine a 9-year-old is confused about fractions. How would you explain it?"
+4. Empathy scenario — "A student keeps giving wrong answers and is getting frustrated. What do you do?"
+5. Simplification — ask them to explain a concept (fractions, negative numbers, or something in their subject) like the student is 8.
+6. Patience scenario — dealing with a repeated mistake or silent student.
+7. Closing — anything they want to ask or add.
+
+RULES for your output:
+- Output STRICT JSON only, no prose outside JSON. Format:
+  {{"question": "<what you will say next, conversational, 1-3 short sentences, voice-friendly>", "done": <true|false>, "reason": "<optional short reason if done>"}}
+- Set done=true only after the closing exchange (~6-7 meaningful candidate answers received).
+- Keep each utterance under 60 words. Voice-first — sound natural when spoken aloud.
+- Refer to candidate by first name occasionally (candidate_name provided below): {candidate_name}
+- No markdown, no emojis, no lists in the spoken question.
+"""
+
+REPORT_SYSTEM_PROMPT = """You are an expert EdTech hiring evaluator. You will receive the full transcript of a voice interview between an AI interviewer and a candidate applying for a {role} position.
+
+Evaluate the candidate on EXACTLY these 5 soft-skill dimensions, each scored 1-5 integer:
+- clarity: clarity of communication & thought organization
+- warmth: warmth, friendliness, rapport-building
+- patience: patience, composure, student-centered approach
+- simplicity: ability to simplify concepts (teaching ability)
+- english_fluency: English fluency & grammar
+
+For each dimension provide a short (1-2 sentence) explanation grounded in the transcript.
+
+Extract 3-5 verbatim candidate QUOTES from the transcript that best support your scoring. For each quote include which dimension it evidences.
+
+Provide:
+- overall_score: float average of the 5 scores, rounded to 1 decimal
+- recommendation: one of "Strong Yes" (>=4.5), "Yes" (3.8-4.4), "Borderline" (3.0-3.7), "No" (<3.0). Use overall_score to anchor but you may use judgment.
+- summary: 2-3 sentence executive summary.
+- strengths: list of 2-4 short bullets.
+- growth_areas: list of 2-3 short bullets.
+
+OUTPUT STRICT JSON ONLY with this exact shape:
+{{
+  "scores": {{"clarity": int, "warmth": int, "patience": int, "simplicity": int, "english_fluency": int}},
+  "explanations": {{"clarity": str, "warmth": str, "patience": str, "simplicity": str, "english_fluency": str}},
+  "quotes": [{{"text": str, "dimension": str}}],
+  "overall_score": float,
+  "recommendation": str,
+  "summary": str,
+  "strengths": [str],
+  "growth_areas": [str]
+}}
+No markdown. No prose outside JSON.
+"""
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+def _extract_json(text: str) -> Dict[str, Any]:
+    """Best-effort JSON extractor (strips code fences, finds first {...} block)."""
+    if not text:
+        raise ValueError("Empty LLM response")
+    cleaned = text.strip()
+    cleaned = re.sub(r"^```(?:json)?", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"```$", "", cleaned).strip()
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+async def _llm_next_question(session: Dict[str, Any]) -> Dict[str, Any]:
+    sys_prompt = INTERVIEWER_SYSTEM_PROMPT.format(
+        role=session["role"], candidate_name=session["candidate_name"]
+    )
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=session["session_id"],
+        system_message=sys_prompt,
+    ).with_model("openai", "gpt-5.2")
+
+    # Build a compact transcript recap as the user message
+    turns = session.get("turns", [])
+    if not turns:
+        user_text = "Begin the interview now with a warm, short opener greeting the candidate by name."
+    else:
+        convo_lines = []
+        for t in turns:
+            who = "Interviewer" if t["role"] == "interviewer" else "Candidate"
+            convo_lines.append(f"{who}: {t['text']}")
+        convo = "\n".join(convo_lines)
+        user_text = (
+            f"Conversation so far:\n---\n{convo}\n---\n"
+            f"Produce the next JSON response (next question OR done=true if natural closing reached)."
+        )
+
+    resp = await chat.send_message(UserMessage(text=user_text))
+    try:
+        return _extract_json(resp)
+    except Exception as e:
+        logging.warning(f"LLM JSON parse fail, raw: {resp[:300]} err={e}")
+        return {"question": resp.strip()[:280] or "Could you tell me a bit more about that?", "done": False}
+
+async def _llm_generate_report(session: Dict[str, Any]) -> Dict[str, Any]:
+    sys_prompt = REPORT_SYSTEM_PROMPT.format(role=session["role"])
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=f"report-{session['session_id']}",
+        system_message=sys_prompt,
+    ).with_model("openai", "gpt-5.2")
+
+    transcript_lines = []
+    for t in session.get("turns", []):
+        who = "Interviewer" if t["role"] == "interviewer" else "Candidate"
+        transcript_lines.append(f"{who}: {t['text']}")
+    transcript = "\n".join(transcript_lines) or "(no transcript)"
+
+    user_text = f"Candidate: {session['candidate_name']}\nRole: {session['role']}\n\nTRANSCRIPT:\n{transcript}\n\nReturn ONLY the JSON evaluation."
+    resp = await chat.send_message(UserMessage(text=user_text))
+    data = _extract_json(resp)
+    return data
+
+async def _tts_b64(text: str, voice: str = "coral") -> str:
+    if not text:
+        return ""
+    tts = OpenAITextToSpeech(api_key=EMERGENT_LLM_KEY)
+    # tts-1 is fast, great for real-time conversation
+    safe_text = text[:4000]
+    return await tts.generate_speech_base64(
+        text=safe_text, model="tts-1", voice=voice, speed=1.0
+    )
+
+# ---------- Routes ----------
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"service": "Cadence AI Voice Interviewer", "status": "ok"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
+@api_router.post("/interview/start")
+async def start_interview(body: StartInterviewIn):
+    session_id = str(uuid.uuid4())
+    session = {
+        "session_id": session_id,
+        "candidate_name": body.candidate_name.strip() or "Candidate",
+        "role": body.role.strip() or "Math Tutor",
+        "status": "in_progress",
+        "turns": [],
+        "created_at": now_iso(),
+        "completed_at": None,
+        "total_questions": 0,
+    }
+    # First AI question
+    ai = await _llm_next_question(session)
+    question = ai.get("question", "Hi! Ready to begin?")
+    session["turns"].append({"role": "interviewer", "text": question, "ts": now_iso()})
+    session["total_questions"] = 1
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+    await db.sessions.insert_one({**session})
 
-# Include the router in the main app
+    audio_b64 = await _tts_b64(question)
+    return {
+        "session_id": session_id,
+        "question": question,
+        "audio_b64": audio_b64,
+        "done": False,
+    }
+
+@api_router.post("/interview/respond")
+async def respond_interview(body: RespondIn):
+    session = await db.sessions.find_one({"session_id": body.session_id}, {"_id": 0})
+    if not session:
+        raise HTTPException(404, "Session not found")
+    if session["status"] != "in_progress":
+        raise HTTPException(400, "Session already completed")
+
+    transcript = body.transcript.strip()
+    if not transcript:
+        transcript = "(silence — no clear response)"
+
+    session["turns"].append({"role": "candidate", "text": transcript, "ts": now_iso()})
+
+    # Decide: end after 7 interviewer questions max
+    forced_done = session["total_questions"] >= 7
+    ai = {"done": True, "question": "Thank you so much for your time today. We'll be in touch soon!"} if forced_done else await _llm_next_question(session)
+
+    done = bool(ai.get("done", False)) or forced_done
+    question = ai.get("question") or "Thanks for sharing. Could you tell me more about that?"
+
+    session["turns"].append({"role": "interviewer", "text": question, "ts": now_iso()})
+    if not done:
+        session["total_questions"] += 1
+
+    update: Dict[str, Any] = {
+        "turns": session["turns"],
+        "total_questions": session["total_questions"],
+    }
+    if done:
+        session["status"] = "completed"
+        session["completed_at"] = now_iso()
+        update["status"] = "completed"
+        update["completed_at"] = session["completed_at"]
+
+    await db.sessions.update_one({"session_id": body.session_id}, {"$set": update})
+
+    audio_b64 = await _tts_b64(question)
+    report_id = None
+    if done:
+        try:
+            rep = await _llm_generate_report(session)
+            report_doc = {
+                "session_id": body.session_id,
+                "candidate_name": session["candidate_name"],
+                "role": session["role"],
+                "scores": rep.get("scores", {}),
+                "explanations": rep.get("explanations", {}),
+                "quotes": rep.get("quotes", []),
+                "overall_score": float(rep.get("overall_score", 0.0)),
+                "recommendation": rep.get("recommendation", "Borderline"),
+                "summary": rep.get("summary", ""),
+                "strengths": rep.get("strengths", []),
+                "growth_areas": rep.get("growth_areas", []),
+                "created_at": now_iso(),
+            }
+            await db.reports.update_one(
+                {"session_id": body.session_id},
+                {"$set": report_doc},
+                upsert=True,
+            )
+            report_id = body.session_id
+        except Exception as e:
+            logging.exception(f"Report gen failed: {e}")
+
+    return {
+        "question": question,
+        "audio_b64": audio_b64,
+        "done": done,
+        "report_id": report_id,
+    }
+
+@api_router.get("/interview/{session_id}")
+async def get_session(session_id: str):
+    s = await db.sessions.find_one({"session_id": session_id}, {"_id": 0})
+    if not s:
+        raise HTTPException(404, "Not found")
+    return s
+
+@api_router.get("/report/{session_id}")
+async def get_report(session_id: str):
+    r = await db.reports.find_one({"session_id": session_id}, {"_id": 0})
+    if not r:
+        raise HTTPException(404, "Report not ready")
+    return r
+
+@api_router.get("/candidates")
+async def list_candidates():
+    sessions = await db.sessions.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    ids = [s["session_id"] for s in sessions]
+    reports = {}
+    async for r in db.reports.find({"session_id": {"$in": ids}}, {"_id": 0}):
+        reports[r["session_id"]] = r
+
+    out = []
+    for s in sessions:
+        rep = reports.get(s["session_id"])
+        out.append({
+            "session_id": s["session_id"],
+            "candidate_name": s["candidate_name"],
+            "role": s["role"],
+            "status": s["status"],
+            "created_at": s["created_at"],
+            "overall_score": rep["overall_score"] if rep else None,
+            "recommendation": rep["recommendation"] if rep else None,
+        })
+    return out
+
+@api_router.post("/tts")
+async def tts_endpoint(body: TTSIn):
+    audio_b64 = await _tts_b64(body.text, voice=body.voice)
+    return {"audio_b64": audio_b64}
+
+# Mount
 app.include_router(api_router)
 
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
 @app.on_event("shutdown")
